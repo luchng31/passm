@@ -4,15 +4,25 @@ import { SessionContext } from '../lib/session';
 import { Unlock } from './Unlock';
 
 vi.mock('../lib/api', () => ({
+  biometricStatus: vi.fn(),
   getSyncConfig: vi.fn(),
   setSyncConfig: vi.fn(),
   hasVault: vi.fn(),
   createVault: vi.fn(),
   unlock: vi.fn(),
+  unlockBiometric: vi.fn(),
   syncNow: vi.fn(),
 }));
 
-import { createVault, getSyncConfig, hasVault, setSyncConfig, unlock } from '../lib/api';
+import {
+  biometricStatus,
+  createVault,
+  getSyncConfig,
+  hasVault,
+  setSyncConfig,
+  unlock,
+  unlockBiometric,
+} from '../lib/api';
 
 const sessionValue = {
   unlocked: false,
@@ -35,6 +45,7 @@ describe('Unlock', () => {
     vi.clearAllMocks();
     vi.mocked(getSyncConfig).mockResolvedValue(null);
     vi.mocked(hasVault).mockResolvedValue(false);
+    vi.mocked(biometricStatus).mockResolvedValue({ available: false, enabled: false });
   });
 
   it('shows the sync config form when sync is not configured', async () => {
@@ -123,5 +134,17 @@ describe('Unlock', () => {
 
     expect(unlock).toHaveBeenCalledWith('pw');
     await waitFor(() => expect(sessionValue.setUnlocked).toHaveBeenCalledWith(true));
+  });
+
+  it('auto-prompts biometric unlock when enabled (no in-page button)', async () => {
+    vi.mocked(getSyncConfig).mockResolvedValue({ remote_url: 'https://github.com/a/v.git' });
+    vi.mocked(hasVault).mockResolvedValue(true);
+    vi.mocked(biometricStatus).mockResolvedValue({ available: true, enabled: true });
+    vi.mocked(unlockBiometric).mockResolvedValue(undefined);
+    renderUnlock();
+
+    await waitFor(() => expect(unlockBiometric).toHaveBeenCalled());
+    await waitFor(() => expect(sessionValue.setUnlocked).toHaveBeenCalledWith(true));
+    expect(screen.queryByRole('button', { name: /指纹/ })).not.toBeInTheDocument();
   });
 });

@@ -20,6 +20,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::biometric::BiometricStatus;
 use crate::session::{unlock_session, Clock, PendingSync, SessionState, SystemClock};
 use crate::AppPaths;
 
@@ -549,7 +550,21 @@ pub(crate) async fn unlock(app: AppHandle, password: String) -> Result<(), Comma
         ErrorKind::NotFound => CommandError::VaultFileMissing,
         _ => CommandError::Io(e),
     })?;
-    let (vault, vault_key) = unlock_vault(&password, &blob)?;
+    let (_vault, vault_key) = unlock_vault(&password, &blob)?;
+    finish_unlock(&app, vault_key).await
+}
+
+/// Completes an unlock from an already-derived vault key: decrypt the vault,
+/// restore the sync PAT, register the session, then sync and scrub best-effort.
+/// Shared by password unlock and biometric unlock (the key never comes from JS).
+async fn finish_unlock(app: &AppHandle, vault_key: [u8; 32]) -> Result<(), CommandError> {
+    let paths = app.state::<AppPaths>();
+    let blob_path = paths.data_dir.join("repo").join(passm_sync::VAULT_FILE);
+    let blob = fs::read(&blob_path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => CommandError::VaultFileMissing,
+        _ => CommandError::Io(e),
+    })?;
+    let vault = decrypt_vault_with_key(&vault_key, &blob)?;
     let device_id =
         passm_sync::device_id::load_or_create(&paths.data_dir).map_err(CommandError::Sync)?;
     let state = app.state::<Mutex<SessionState>>();
@@ -574,8 +589,8 @@ pub(crate) async fn unlock(app: AppHandle, password: String) -> Result<(), Comma
         let _ = save_sync_config(&paths.data_dir, &SyncConfig { remote_url });
     }
     let _ = ensure_repo_ready(&paths.data_dir);
-    let _ = sync_now_inner(&app).await;
-    scrub_legacy_tombstones(&app);
+    let _ = sync_now_inner(app).await;
+    scrub_legacy_tombstones(app);
     Ok(())
 }
 
@@ -833,6 +848,133 @@ pub(crate) async fn set_sync_config(
         }
     }
     Ok(())
+}
+
+/// Reports whether biometric unlock is available and enabled (no secrets).
+#[tauri::command]
+pub(crate) async fn biometric_status(app: AppHandle) -> Result<BiometricStatus, CommandError> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = crate::biometric::handle(&app).map_err(CommandError::Internal)?;
+        handle
+            .run_mobile_plugin_async("status", ())
+            .await
+            .map_err(map_biometric_error)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(BiometricStatus {
+            available: false,
+            enabled: false,
+            reason: Some("仅 Android 支持生物识别".into()),
+        })
+    }
+}
+
+/// Enables biometric unlock for the unlocked session. The Keystore key is
+/// user-auth-bound, so enabling still requires a biometric prompt in Kotlin.
+#[tauri::command]
+pub(crate) async fn enable_biometric(app: AppHandle) -> Result<BiometricStatus, CommandError> {
+    #[cfg(target_os = "android")]
+    {
+        let state = app.state::<Mutex<SessionState>>();
+        let vault_key = {
+            let guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .vault_key
+                .as_ref()
+                .ok_or(CommandError::Locked)?
+                .clone()
+        };
+        let handle = crate::biometric::handle(&app).map_err(CommandError::Internal)?;
+        let payload = serde_json::json!({ "key": vault_key.to_vec() });
+        handle
+            .run_mobile_plugin_async("enable", payload)
+            .await
+            .map_err(map_biometric_error)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err(CommandError::InvalidInput("仅 Android 支持生物识别".into()))
+    }
+}
+
+/// Disables biometric unlock after re-verifying the master password.
+#[tauri::command]
+pub(crate) async fn disable_biometric(
+    app: AppHandle,
+    password: String,
+) -> Result<BiometricStatus, CommandError> {
+    let password = Zeroizing::new(password);
+    let paths = app.state::<AppPaths>();
+    let blob_path = paths.data_dir.join("repo").join(passm_sync::VAULT_FILE);
+    let blob = fs::read(&blob_path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => CommandError::VaultFileMissing,
+        _ => CommandError::Io(e),
+    })?;
+    let (_vault, _key) = unlock_vault(&password, &blob)?;
+    #[cfg(target_os = "android")]
+    {
+        let handle = crate::biometric::handle(&app).map_err(CommandError::Internal)?;
+        handle
+            .run_mobile_plugin_async("disable", ())
+            .await
+            .map_err(map_biometric_error)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err(CommandError::InvalidInput("仅 Android 支持生物识别".into()))
+    }
+}
+
+/// Unlocks the session from the Keystore-wrapped vault key after biometric or
+/// device-credential authentication. The key stays in native memory.
+#[tauri::command]
+pub(crate) async fn unlock_biometric(app: AppHandle) -> Result<(), CommandError> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct UnlockKey {
+            key: Vec<u8>,
+        }
+        let handle = crate::biometric::handle(&app).map_err(CommandError::Internal)?;
+        let unlocked: UnlockKey = handle
+            .run_mobile_plugin_async("unlock", ())
+            .await
+            .map_err(map_biometric_error)?;
+        if unlocked.key.len() != 32 {
+            return Err(CommandError::Internal("invalid vault key length".into()));
+        }
+        let mut vault_key = [0u8; 32];
+        vault_key.copy_from_slice(&unlocked.key);
+        finish_unlock(&app, vault_key).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err(CommandError::InvalidInput("仅 Android 支持生物识别".into()))
+    }
+}
+
+#[cfg(target_os = "android")]
+fn map_biometric_error(err: tauri::plugin::mobile::PluginInvokeError) -> CommandError {
+    let msg = err.to_string();
+    if msg.contains("key_invalidated") {
+        CommandError::InvalidInput("生物识别密钥已失效，请用主密码解锁后重新开启".into())
+    } else if msg.contains("not_enabled") {
+        CommandError::InvalidInput("未开启生物识别".into())
+    } else if msg.contains("unsupported") {
+        CommandError::InvalidInput("当前系统不支持生物识别解锁".into())
+    } else if msg.contains("biometric_error:13") {
+        CommandError::InvalidInput("已取消生物识别".into())
+    } else {
+        CommandError::Internal(format!("生物识别失败: {msg}"))
+    }
 }
 
 fn parse_entry_id(id: &str) -> Result<Uuid, CommandError> {

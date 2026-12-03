@@ -43,6 +43,12 @@ export interface SyncConfig {
   remote_url: string;
 }
 
+export interface BiometricStatus {
+  available: boolean;
+  enabled: boolean;
+  reason?: string | null;
+}
+
 export type CopyField = 'password' | 'username' | 'url';
 
 // ---------------------------------------------------------------------------
@@ -114,4 +120,20 @@ export function hasVault(): Promise<boolean> {
 
 export function createVault(password: string): Promise<void> {
   return invoke('create_vault', { password });
+}
+
+export function biometricStatus(): Promise<BiometricStatus> {
+  return invoke('biometric_status');
+}
+
+export function enableBiometric(): Promise<BiometricStatus> {
+  return invoke('enable_biometric');
+}
+
+export function disableBiometric(password: string): Promise<BiometricStatus> {
+  return invoke('disable_biometric', { password });
+}
+
+export function unlockBiometric(): Promise<void> {
+  return invoke('unlock_biometric');
 }

@@ -19,3 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# passm biometric plugin: registered by class name from Rust and invoked via
+# reflection on @Command methods.
+-keep class com.passm.app.BiometricPlugin { *; }
+-keepclassmembers class * {
+    @app.tauri.annotation.Command <methods>;
+}
+-keep class app.tauri.annotation.** { *; }

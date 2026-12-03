@@ -1,5 +1,15 @@
-import { useEffect, useState } from 'react';
-import { createVault, getSyncConfig, hasVault, setSyncConfig, syncNow, unlock } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import {
+  biometricStatus,
+  createVault,
+  getSyncConfig,
+  hasVault,
+  setSyncConfig,
+  syncNow,
+  unlock,
+  unlockBiometric,
+} from '../lib/api';
+import type { BiometricStatus } from '../lib/api';
 import { useSession } from '../lib/session';
 
 type Stage = 'loading' | 'config' | 'create' | 'unlock';
@@ -15,6 +25,22 @@ export function Unlock() {
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [biometric, setBiometric] = useState<BiometricStatus | null>(null);
+  const bioPrompted = useRef(false);
+  const bioActions = useRef({ bumpRefresh, setUnlocked });
+  bioActions.current = { bumpRefresh, setUnlocked };
+
+  useEffect(() => {
+    let cancelled = false;
+    biometricStatus()
+      .then((status) => {
+        if (!cancelled) setBiometric(status);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -100,6 +126,33 @@ export function Unlock() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (stage !== 'unlock' || !biometric?.available || !biometric.enabled) return;
+    if (bioPrompted.current) return;
+    bioPrompted.current = true;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    unlockBiometric()
+      .then(() => {
+        if (cancelled) return;
+        bioActions.current.bumpRefresh();
+        setPassword('');
+        bioActions.current.setUnlocked(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const message = String(err);
+        if (!message.includes('已取消')) {
+          setError(message);
+        }
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [stage, biometric]);
 
   if (stage === 'loading') {
     return (

@@ -3,6 +3,7 @@
 //! All testable logic lives in [`session`] as pure functions; this module only
 //! wires them into Tauri commands, the tray menu, and the auto-lock timer.
 
+mod biometric;
 pub(crate) mod commands;
 mod session;
 
@@ -139,6 +140,7 @@ async fn get_session_status(app: AppHandle) -> Result<SessionStatus, String> {
 pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(biometric::init())
         .setup(|app| {
             // Resolve the app data dir once; repo/backups/device_id live under it.
             let data_dir = app.path().app_data_dir()?;
@@ -173,7 +175,11 @@ pub fn run() -> tauri::Result<()> {
             commands::generate_password,
             commands::sync_now,
             commands::get_sync_config,
-            commands::set_sync_config
+            commands::set_sync_config,
+            commands::biometric_status,
+            commands::enable_biometric,
+            commands::disable_biometric,
+            commands::unlock_biometric
         ])
         .run(tauri::generate_context!())
 }
