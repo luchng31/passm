@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "passm",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "identifier": "com.passm.app",
   "build": {
     "frontendDist": "../dist",
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": ""
+    "beforeBuildCommand": "npm run build"
   },
   "app": {
     "windows": [
