@@ -3047,6 +3047,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "winreg 0.52.0",
+ "zeroize",
 ]
 
 [[package]]

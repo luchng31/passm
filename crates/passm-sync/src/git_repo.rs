@@ -881,9 +881,6 @@ mod tests {
         )
         .unwrap();
         assert!(cred.has_username());
-        assert_eq!(
-            cred.credtype(),
-            CredentialType::USER_PASS_PLAINTEXT.bits() as i32
-        );
+        assert_eq!(cred.credtype(), CredentialType::USER_PASS_PLAINTEXT.bits());
     }
 }

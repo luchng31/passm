@@ -6,6 +6,7 @@ use sha2::Sha256;
 use zeroize::Zeroize;
 
 pub mod envelope;
+pub mod secret;
 
 /// Argon2id KDF parameters. Defaults match the PASSM1 spec: 64 MiB / t=3 / p=4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +68,20 @@ pub fn derive_vault_key(master: &[u8; 32]) -> Result<[u8; 32], hkdf::InvalidLeng
     let mut vault_key = [0u8; 32];
     hk.expand(b"passm-v1-vault-key", &mut vault_key)?;
     Ok(vault_key)
+}
+
+/// Derives the 32-byte sync-PAT key from the vault key via HKDF-SHA256.
+///
+/// Using a domain-separated subkey (distinct `info`) keeps the PAT ciphertext
+/// independent from the vault ciphertext even though both ultimately derive
+/// from the same master password. The PAT is only ever encrypted at rest with
+/// a key that requires the master password to reconstruct, so a same-user
+/// process cannot read it from disk (or the OS keyring) without unlocking.
+pub fn derive_pat_key(vault_key: &[u8; 32]) -> Result<[u8; 32], hkdf::InvalidLength> {
+    let hk = Hkdf::<Sha256>::new(None, vault_key);
+    let mut pat_key = [0u8; 32];
+    hk.expand(b"passm-v1-pat-key", &mut pat_key)?;
+    Ok(pat_key)
 }
 
 #[cfg(test)]

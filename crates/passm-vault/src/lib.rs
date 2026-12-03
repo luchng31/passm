@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 /// A single password entry; `deleted` acts as a tombstone for sync/merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,9 +54,19 @@ impl Entry {
         self.updated_at = now_unix_secs();
     }
 
-    /// Mark this entry as deleted (tombstone).
+    /// Mark this entry as deleted and erase its secret fields.
+    ///
+    /// A tombstone keeps only the identity/sync metadata (`id`, `version`,
+    /// `device_id`, timestamps, `deleted`). The plaintext title, username,
+    /// password, url and notes are zeroized before clearing so a "deleted"
+    /// credential is not recoverable from the vault, its backups, or history.
     pub fn mark_deleted(&mut self) {
         self.deleted = true;
+        self.title.zeroize();
+        self.username.zeroize();
+        self.password.zeroize();
+        self.url.zeroize();
+        self.notes.zeroize();
     }
 }
 
@@ -84,6 +95,29 @@ impl Vault {
         sorted.sort_by_key(|e| e.id);
         let vault = Vault { entries: sorted };
         serde_json::to_vec(&vault)
+    }
+
+    /// Erases plaintext secrets from any tombstone that still carries them,
+    /// returning `true` when something changed. This migrates vaults written by
+    /// older builds whose `mark_deleted` preserved the secret fields.
+    pub fn scrub_tombstones(&mut self) -> bool {
+        let mut changed = false;
+        for entry in self.entries.iter_mut().filter(|e| e.deleted) {
+            if !entry.title.is_empty()
+                || !entry.username.is_empty()
+                || !entry.password.is_empty()
+                || !entry.url.is_empty()
+                || !entry.notes.is_empty()
+            {
+                entry.title.zeroize();
+                entry.username.zeroize();
+                entry.password.zeroize();
+                entry.url.zeroize();
+                entry.notes.zeroize();
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -246,11 +280,33 @@ mod tests {
     }
 
     #[test]
-    fn mark_deleted_sets_tombstone() {
+    fn mark_deleted_sets_tombstone_and_erases_secrets() {
         let mut entry = entry_with_id(Uuid::new_v4());
         assert!(!entry.deleted);
         entry.mark_deleted();
         assert!(entry.deleted);
+        assert!(entry.title.is_empty());
+        assert!(entry.username.is_empty());
+        assert!(entry.password.is_empty());
+        assert!(entry.url.is_empty());
+        assert!(entry.notes.is_empty());
+        assert_eq!(entry.version, 1, "version is preserved for merge");
+    }
+
+    #[test]
+    fn scrub_tombstones_clears_only_deleted_entries() {
+        let mut vault = Vault {
+            entries: vec![
+                entry_with_fields(Uuid::new_v4(), 1, "dev-a", false),
+                entry_with_fields(Uuid::new_v4(), 2, "dev-a", true),
+            ],
+        };
+        let live_before = vault.entries[0].clone();
+        assert!(vault.scrub_tombstones());
+        assert_eq!(vault.entries[0], live_before, "live entry untouched");
+        assert!(vault.entries[1].password.is_empty());
+        assert!(vault.entries[1].username.is_empty());
+        assert!(!vault.scrub_tombstones(), "second scrub is a no-op");
     }
 
     #[test]

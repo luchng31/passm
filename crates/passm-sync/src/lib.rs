@@ -1,4 +1,5 @@
-//! passm-sync: git-backed sync (git2), PAT storage (keyring), device identity.
+//! passm-sync: git-backed sync (git2), PAT storage (encrypted file; one-time
+//! keyring migration), device identity.
 
 pub mod android_proxy;
 pub mod device_id;
@@ -15,5 +16,5 @@ pub use git_repo::{
     ensure_clone, fetch, is_fast_forward, push, read_vault_from_ref, remote_head, repo_dir,
     write_vault_file,
 };
-pub use pat_store::{KeyringPatStore, MockPatStore, PatStore};
+pub use pat_store::{load_or_migrate, FilePatStore, KeyringPatStore, MockPatStore, PatStore};
 pub use sync_engine::{backup_vault, sync, SyncOutcome, VAULT_FILE};

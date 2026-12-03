@@ -20,11 +20,13 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::session::{unlock_session, Clock, SessionState, SystemClock};
+use crate::session::{unlock_session, Clock, PendingSync, SessionState, SystemClock};
 use crate::AppPaths;
 
 /// Seconds after which a copied secret is cleared from the clipboard.
 pub const CLIPBOARD_CLEAR_SECS: u64 = 30;
+/// Encrypted sync-PAT file under the app data dir (never plaintext).
+pub const PAT_FILE: &str = "pat.enc";
 /// Password generator length bounds (clamped, never errors).
 pub const PASSWORD_MIN_LEN: u32 = 8;
 pub const PASSWORD_MAX_LEN: u32 = 128;
@@ -394,6 +396,75 @@ pub fn save_sync_config(data_dir: &Path, config: &SyncConfig) -> Result<(), Comm
 // Internal helpers (Tauri runtime)
 // ---------------------------------------------------------------------------
 
+/// Builds a file-backed PAT store bound to a vault-key-derived subkey.
+fn file_pat_store(
+    data_dir: &Path,
+    vault_key: &[u8; 32],
+) -> Result<passm_sync::FilePatStore, CommandError> {
+    let key = passm_crypto::derive_pat_key(vault_key)
+        .map_err(|e| CommandError::Internal(format!("PAT key derivation failed: {e}")))?;
+    Ok(passm_sync::FilePatStore::new(data_dir.join(PAT_FILE), key))
+}
+
+/// Seals `pat` to `pat.enc` under a subkey of `vault_key`.
+fn persist_pat(data_dir: &Path, vault_key: &[u8; 32], pat: &str) -> Result<(), CommandError> {
+    file_pat_store(data_dir, vault_key)?
+        .set(pat)
+        .map_err(CommandError::Sync)
+}
+
+/// Loads the encrypted PAT, migrating a legacy plaintext keyring entry on the
+/// first unlock after upgrade (the keyring entry is deleted once migrated).
+fn resolve_pat(data_dir: &Path, vault_key: &[u8; 32]) -> Option<String> {
+    let file = file_pat_store(data_dir, vault_key).ok()?;
+    if let Ok(Some(pat)) = file.get() {
+        return Some(pat);
+    }
+    let legacy = passm_sync::KeyringPatStore::new().ok()?;
+    passm_sync::load_or_migrate(&file, &legacy).ok().flatten()
+}
+
+/// Resolves the PAT for a freshly unlocked session. A pending onboarding PAT is
+/// sealed now (and its remote URL is returned so the caller can write
+/// `sync_config.json`); otherwise the encrypted file / legacy keyring is used.
+fn take_or_load_pat(
+    data_dir: &Path,
+    vault_key: &[u8; 32],
+    pending: Option<PendingSync>,
+) -> (Option<String>, Option<String>) {
+    match pending {
+        Some(pending) => {
+            let persisted = persist_pat(data_dir, vault_key, pending.pat.as_str()).is_ok();
+            let pat = pending.pat.to_string();
+            let remote = persisted.then_some(pending.remote_url);
+            (Some(pat), remote)
+        }
+        None => (resolve_pat(data_dir, vault_key), None),
+    }
+}
+
+/// Best-effort scrub of tombstones left by older builds, re-encrypting and
+/// committing the vault when any plaintext secret was removed.
+fn scrub_legacy_tombstones(app: &AppHandle) {
+    let state = app.state::<Mutex<SessionState>>();
+    let changed = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .vault
+            .as_mut()
+            .map(|vault| vault.scrub_tombstones())
+            .unwrap_or(false)
+    };
+    if changed {
+        let guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = persist_vault(app, &guard, "scrub: tombstones");
+    }
+}
+
 /// Restores the in-memory repo handle from disk when a repo already exists
 /// (offline-safe: `ensure_clone` only opens + repairs origin when `.git`
 /// exists, no network). Needed because `passm_sync`'s repo handle is
@@ -404,9 +475,9 @@ fn ensure_repo_ready(data_dir: &Path) -> Result<(), CommandError> {
     if !repo_dir.join(".git").exists() {
         return Err(CommandError::SyncNotConfigured);
     }
-    let pat_store = passm_sync::KeyringPatStore::new()?;
-    let pat = Zeroizing::new(pat_store.get()?.unwrap_or_default());
-    passm_sync::ensure_clone(&config.remote_url, &repo_dir, &pat)?;
+    // The clone already exists, so this only repairs the origin URL and
+    // registers the repo handle; no credentials are used.
+    passm_sync::ensure_clone(&config.remote_url, &repo_dir, "")?;
     Ok(())
 }
 
@@ -436,19 +507,22 @@ fn persist_vault(app: &AppHandle, state: &SessionState, msg: &str) -> Result<(),
     }
 }
 
-/// Runs a sync pass with the session's key + device id and the keyring PAT.
+/// Runs a sync pass with the session's key + device id and the in-memory PAT.
 /// The blocking git work runs on the blocking thread pool.
 async fn sync_now_inner(app: &AppHandle) -> Result<SyncStatus, CommandError> {
     let state = app.state::<Mutex<SessionState>>();
-    let (vault_key, device_id) = {
+    let (vault_key, device_id, pat) = {
         let guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = guard.vault_key.as_ref().ok_or(CommandError::Locked)?;
-        (key.clone(), guard.device_id.clone())
+        let pat = guard.pat.as_ref().ok_or(CommandError::SyncNotConfigured)?;
+        (
+            key.clone(),
+            guard.device_id.clone(),
+            Zeroizing::new(pat.to_string()),
+        )
     };
-    let pat_store = passm_sync::KeyringPatStore::new()?;
-    let pat = Zeroizing::new(pat_store.get()?.ok_or(CommandError::SyncNotConfigured)?);
     let reload_key = vault_key.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         passm_sync::sync(&pat, &vault_key, &device_id)
@@ -479,15 +553,29 @@ pub(crate) async fn unlock(app: AppHandle, password: String) -> Result<(), Comma
     let device_id =
         passm_sync::device_id::load_or_create(&paths.data_dir).map_err(CommandError::Sync)?;
     let state = app.state::<Mutex<SessionState>>();
+    let pending = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending_sync.take()
+    };
+    let (pat, pending_remote) = take_or_load_pat(&paths.data_dir, &vault_key, pending);
     {
         let mut guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.device_id = device_id;
         unlock_session(&mut guard, vault_key, vault, SystemClock.now_unix());
+        if let Some(pat) = pat {
+            guard.pat = Some(Zeroizing::new(pat));
+        }
+    }
+    if let Some(remote_url) = pending_remote {
+        let _ = save_sync_config(&paths.data_dir, &SyncConfig { remote_url });
     }
     let _ = ensure_repo_ready(&paths.data_dir);
     let _ = sync_now_inner(&app).await;
+    scrub_legacy_tombstones(&app);
     Ok(())
 }
 
@@ -521,6 +609,13 @@ pub(crate) async fn create_vault(app: AppHandle, password: String) -> Result<(),
     let device_id =
         passm_sync::device_id::load_or_create(&paths.data_dir).map_err(CommandError::Sync)?;
     let state = app.state::<Mutex<SessionState>>();
+    let pending = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending_sync.take()
+    };
+    let (pat, pending_remote) = take_or_load_pat(&paths.data_dir, &vault_key, pending);
     {
         let mut guard = state
             .lock()
@@ -532,6 +627,12 @@ pub(crate) async fn create_vault(app: AppHandle, password: String) -> Result<(),
             Vault::empty(),
             SystemClock.now_unix(),
         );
+        if let Some(pat) = pat {
+            guard.pat = Some(Zeroizing::new(pat));
+        }
+    }
+    if let Some(remote_url) = pending_remote {
+        let _ = save_sync_config(&paths.data_dir, &SyncConfig { remote_url });
     }
     let _ = ensure_repo_ready(&paths.data_dir);
     let _ = sync_now_inner(&app).await;
@@ -613,7 +714,7 @@ pub(crate) async fn delete(app: AppHandle, id: String) -> Result<Entry, CommandE
         let vault = guard.vault.as_mut().ok_or(CommandError::Locked)?;
         delete_entry(vault, id, &device_id)?
     };
-    let msg = format!("delete: {}", entry.title);
+    let msg = "delete".to_string();
     persist_vault(&app, &guard, &msg)?;
     Ok(entry)
 }
@@ -683,8 +784,10 @@ pub(crate) async fn get_sync_config(app: AppHandle) -> Result<Option<SyncConfig>
     load_sync_config(&paths.data_dir)
 }
 
-/// Configure sync: clone/repair the repo, store the PAT in the keyring, and
-/// persist the remote URL. The PAT is never written to the repo or config.
+/// Configure sync: clone/repair the repo and persist the remote URL. The PAT is
+/// sealed with a vault-key-derived subkey (`pat.enc`) when a vault is already
+/// unlocked; otherwise it is held in memory until the vault is created/unlocked
+/// and only then sealed. The PAT is never written in clear or into the repo.
 #[tauri::command]
 pub(crate) async fn set_sync_config(
     app: AppHandle,
@@ -698,14 +801,37 @@ pub(crate) async fn set_sync_config(
     // in-memory SSL store before any network operation (no file I/O).
     passm_sync::ensure_cert_store()?;
     passm_sync::ensure_clone(&remote_url, &repo_dir, &pat)?;
-    let pat_store = passm_sync::KeyringPatStore::new()?;
-    pat_store.set(&pat)?;
-    save_sync_config(
-        &paths.data_dir,
-        &SyncConfig {
-            remote_url: remote_url.clone(),
-        },
-    )?;
+
+    let state = app.state::<Mutex<SessionState>>();
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pat_key = guard
+        .vault_key
+        .as_ref()
+        .map(|key| passm_crypto::derive_pat_key(key));
+    match pat_key {
+        Some(Ok(key)) => {
+            passm_sync::FilePatStore::new(paths.data_dir.join(PAT_FILE), key)
+                .set(pat.as_str())
+                .map_err(CommandError::Sync)?;
+            guard.pat = Some(Zeroizing::new(pat.as_str().to_string()));
+            guard.pending_sync = None;
+            drop(guard);
+            save_sync_config(&paths.data_dir, &SyncConfig { remote_url })?;
+        }
+        Some(Err(e)) => {
+            return Err(CommandError::Internal(format!(
+                "PAT key derivation failed: {e}"
+            )))
+        }
+        None => {
+            guard.pending_sync = Some(PendingSync {
+                remote_url,
+                pat: Zeroizing::new(pat.as_str().to_string()),
+            });
+        }
+    }
     Ok(())
 }
 

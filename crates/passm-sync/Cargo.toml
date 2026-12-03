@@ -26,6 +26,7 @@ keyring-core = "1"
 passm-crypto = { path = "../passm-crypto" }
 passm-vault = { path = "../passm-vault" }
 serde_json = "1"
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Reads the WinINET "system proxy" (the same setting browsers use) so the git

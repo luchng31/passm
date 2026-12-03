@@ -1,7 +1,12 @@
 //! PAT storage abstraction over the platform keyring.
 
 use crate::error::SyncError;
+use passm_crypto::secret;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 /// Service/user pair identifying the PAT credential in the platform keyring.
 const KEYRING_SERVICE: &str = "passm";
@@ -118,6 +123,89 @@ impl PatStore for MockPatStore {
     }
 }
 
+/// PAT store backed by an AEAD-encrypted file.
+///
+/// The file holds only ciphertext keyed by an HKDF-derived subkey of the vault
+/// key, so reading it requires the master password. This replaces the plaintext
+/// OS-keyring entry: a same-user process can still read the *file*, but it
+/// cannot recover the PAT without unlocking the vault.
+pub struct FilePatStore {
+    path: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// AAD binding the sealed PAT blob to its purpose/format.
+const PAT_AAD: &[u8] = b"passm-pat-v1";
+
+impl FilePatStore {
+    /// Creates a store at `path` whose contents are sealed with `key`.
+    pub fn new(path: impl Into<PathBuf>, key: [u8; 32]) -> Self {
+        Self {
+            path: path.into(),
+            key: Zeroizing::new(key),
+        }
+    }
+}
+
+impl PatStore for FilePatStore {
+    fn get(&self) -> Result<Option<String>, SyncError> {
+        match fs::read(&self.path) {
+            Ok(blob) => {
+                let plaintext =
+                    secret::open(&self.key, PAT_AAD, &blob).map_err(SyncError::Envelope)?;
+                String::from_utf8(plaintext)
+                    .map(Some)
+                    .map_err(|_| SyncError::KeyringError("stored PAT is not valid UTF-8".into()))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(SyncError::Io(e)),
+        }
+    }
+
+    fn set(&self, pat: &str) -> Result<(), SyncError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(SyncError::Io)?;
+        }
+        let blob = secret::seal(&self.key, PAT_AAD, pat.as_bytes()).map_err(SyncError::Envelope)?;
+        fs::write(&self.path, &blob).map_err(SyncError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn delete(&self) -> Result<(), SyncError> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SyncError::Io(e)),
+        }
+    }
+}
+
+/// Reads the PAT from the encrypted file, falling back to a one-time migration
+/// from `legacy` (the OS keyring): if the file has no PAT and `legacy` does,
+/// the PAT is persisted encrypted and the legacy entry is deleted. This is what
+/// removes pre-existing plaintext keyring entries on the first unlock.
+pub fn load_or_migrate(
+    file: &FilePatStore,
+    legacy: &dyn PatStore,
+) -> Result<Option<String>, SyncError> {
+    if let Some(pat) = file.get()? {
+        return Ok(Some(pat));
+    }
+    match legacy.get()? {
+        Some(pat) if !pat.is_empty() => {
+            file.set(&pat)?;
+            let _ = legacy.delete();
+            Ok(Some(pat))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +254,84 @@ mod tests {
         assert_eq!(store.get().unwrap(), Some("ghp_ci_probe".to_string()));
         store.delete().unwrap();
         assert_eq!(store.get().unwrap(), None);
+    }
+
+    fn file_store(dir: &std::path::Path, key: [u8; 32]) -> FilePatStore {
+        FilePatStore::new(dir.join("pat.enc"), key)
+    }
+
+    #[test]
+    fn file_store_missing_file_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(file_store(dir.path(), [1; 32]).get().unwrap(), None);
+    }
+
+    #[test]
+    fn file_store_roundtrip_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path(), [1; 32]);
+        store.set("github_pat_example").unwrap();
+        assert_eq!(store.get().unwrap(), Some("github_pat_example".to_string()));
+        assert!(dir.path().join("pat.enc").exists());
+        store.delete().unwrap();
+        assert_eq!(store.get().unwrap(), None);
+    }
+
+    #[test]
+    fn file_store_does_not_contain_plaintext_pat() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(dir.path(), [1; 32]);
+        store.set("github_pat_super_secret").unwrap();
+        let raw = fs::read(dir.path().join("pat.enc")).unwrap();
+        assert!(!raw
+            .windows(b"github_pat_super_secret".len())
+            .any(|w| w == b"github_pat_super_secret"));
+    }
+
+    #[test]
+    fn file_store_wrong_key_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        file_store(dir.path(), [1; 32])
+            .set("github_pat_example")
+            .unwrap();
+        let other = file_store(dir.path(), [2; 32]);
+        assert!(other.get().is_err());
+    }
+
+    #[test]
+    fn load_or_migrate_uses_file_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_store(dir.path(), [1; 32]);
+        file.set("pt_in_file").unwrap();
+        let legacy = MockPatStore::default();
+        legacy.set("pt_in_keyring").unwrap();
+        assert_eq!(
+            load_or_migrate(&file, &legacy).unwrap(),
+            Some("pt_in_file".to_string())
+        );
+        assert_eq!(legacy.get().unwrap(), Some("pt_in_keyring".to_string()));
+    }
+
+    #[test]
+    fn load_or_migrate_moves_legacy_pat_into_encrypted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_store(dir.path(), [1; 32]);
+        let legacy = MockPatStore::default();
+        legacy.set("github_pat_legacy").unwrap();
+
+        assert_eq!(
+            load_or_migrate(&file, &legacy).unwrap(),
+            Some("github_pat_legacy".to_string())
+        );
+        assert_eq!(file.get().unwrap(), Some("github_pat_legacy".to_string()));
+        assert_eq!(legacy.get().unwrap(), None, "legacy entry must be deleted");
+    }
+
+    #[test]
+    fn load_or_migrate_none_when_both_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_store(dir.path(), [1; 32]);
+        let legacy = MockPatStore::default();
+        assert_eq!(load_or_migrate(&file, &legacy).unwrap(), None);
     }
 }
